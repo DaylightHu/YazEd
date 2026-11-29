@@ -610,6 +610,7 @@ impl View {
 		let cursor_row = view.cursor_line();
 		let digits = gutter.saturating_sub(1);
 		let bracket_match = view.matching_bracket_bytes(20_000);
+		let indent_width = view.indent_guide_width(rows.clone());
 		for (y, row) in (area.y..status_y).zip(rows) {
 			if gutter > 0 {
 				let number = if row == cursor_row { row + 1 } else { row.abs_diff(cursor_row) };
@@ -622,6 +623,8 @@ impl View {
 			}
 			let mut col = 0;
 			let mut byte = 0;
+			let mut indent_end = 0;
+			let mut in_indent = true;
 			let line_byte = view.line_byte(row);
 			let highlight = view.match_on_line(row);
 			let mut syntax = view.syntax_styles(row).iter().peekable();
@@ -642,6 +645,13 @@ impl View {
 				let start_byte = byte;
 				col += cell_width(g, col);
 				byte += g.len_bytes();
+				if in_indent {
+					if matches!(g.char(0), ' ' | '\t') {
+						indent_end = col;
+					} else {
+						in_indent = false;
+					}
+				}
 				if col > left + width {
 					break;
 				}
@@ -674,6 +684,16 @@ impl View {
 					buf.set_stringn(x, y, grapheme_text(g), col - start, cell_style);
 				} else if cell_style != style {
 					buf.set_style(Rect::new(x, y, (col - start) as u16, 1), cell_style);
+				}
+			}
+			for guide in (0..indent_end).step_by(indent_width) {
+				if !(left..left + width).contains(&guide) {
+					continue;
+				}
+				let cell = &mut buf[(text_x + (guide - left) as u16, y)];
+				if cell.symbol() == " " {
+					let guide_style = cell.style().add_modifier(Modifier::DIM);
+					cell.set_symbol("│").set_style(guide_style);
 				}
 			}
 			if (left..left + width).contains(&col)

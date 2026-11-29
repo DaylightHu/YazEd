@@ -338,6 +338,24 @@ impl View {
 		self.line(self.cursor_line()).chars().take_while(|c| matches!(c, ' ' | '\t')).collect()
 	}
 
+	pub fn indent_guide_width(&self, rows: Range<usize>) -> usize {
+		let mut min_spaces = usize::MAX;
+		for row in rows {
+			let mut spaces = 0;
+			for c in self.line(row).chars() {
+				match c {
+					'\t' => return 4,
+					' ' => spaces += 1,
+					_ => break,
+				}
+			}
+			if spaces > 0 {
+				min_spaces = min_spaces.min(spaces);
+			}
+		}
+		if min_spaces == 2 { 2 } else { 4 }
+	}
+
 	fn indent_style(&self) -> (bool, usize) {
 		let row = self.cursor_line();
 		let mut min_spaces = usize::MAX;
