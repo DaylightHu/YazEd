@@ -356,6 +356,46 @@ impl View {
 		if min_spaces == 2 { 2 } else { 4 }
 	}
 
+	pub fn indent_guides(&self, rows: Range<usize>) -> Vec<Vec<usize>> {
+		if rows.is_empty() {
+			return Vec::new();
+		}
+
+		// Like ibl.nvim's viewport buffer, a small amount of context is enough to
+		// distinguish structural indentation from alignment on continuation lines.
+		let context_start = rows.start.saturating_sub(32);
+		let context_end = rows.end.saturating_add(32).min(self.line_count());
+		let width = self.indent_guide_width(context_start..context_end);
+		let mut state = IndentGuideState::default();
+		let mut result = Vec::with_capacity(rows.len());
+
+		for row in context_start..rows.end {
+			let (indent, whitespace_only, has_tab) = self.line_indent(row);
+			let guides = state.guides(indent, width, whitespace_only, has_tab);
+			if row >= rows.start {
+				result.push(guides);
+			}
+		}
+		result
+	}
+
+	fn line_indent(&self, row: usize) -> (usize, bool, bool) {
+		let mut columns = 0;
+		let mut has_tab = false;
+		for c in self.line(row).chars() {
+			match c {
+				' ' => columns += 1,
+				'\t' => {
+					has_tab = true;
+					columns += 4 - columns % 4;
+				}
+				'\r' | '\n' => return (columns, true, has_tab),
+				_ => return (columns, false, has_tab),
+			}
+		}
+		(columns, true, has_tab)
+	}
+
 	fn indent_style(&self) -> (bool, usize) {
 		let row = self.cursor_line();
 		let mut min_spaces = usize::MAX;
@@ -919,6 +959,84 @@ impl View {
 		}
 		let end = boundary(line, start, false);
 		cell_width(line.byte_slice(start..end), self.column).max(1)
+	}
+}
+
+#[derive(Default)]
+struct IndentGuideState {
+	cap:   bool,
+	seen:  bool,
+	stack: Vec<usize>,
+}
+
+impl IndentGuideState {
+	fn guides(
+		&mut self,
+		indent: usize,
+		width: usize,
+		whitespace_only: bool,
+		has_tab: bool,
+	) -> Vec<usize> {
+		if whitespace_only {
+			// Do not let an empty separator line erase the surrounding block
+			// context; it simply has nothing to draw itself.
+			self.cap = false;
+			self.seen = true;
+			return Vec::new();
+		}
+
+		let mut guides = Vec::new();
+		let smart_cap = self.seen && !has_tab;
+		let indent_cap = if self.cap {
+			self.cap = false;
+			self.stack.first().copied().unwrap_or(0)
+		} else {
+			self.stack.last().copied().unwrap_or(0)
+		};
+
+		for column in (0..indent).step_by(width) {
+			if !smart_cap || self.stack.contains(&column) || column < indent_cap {
+				guides.push(column);
+			} else {
+				// Keep the known block levels, but do not turn argument/string
+				// alignment into a forest of extra guides.
+				self.cap = true;
+			}
+		}
+
+		self.stack.retain(|column| *column < indent);
+		self.stack.push(indent);
+		self.seen = true;
+		guides
+	}
+}
+
+#[cfg(test)]
+mod indent_guide_tests {
+	use super::IndentGuideState;
+
+	#[test]
+	fn follows_structural_indent_levels() {
+		let mut state = IndentGuideState::default();
+		assert_eq!(state.guides(0, 4, false, false), Vec::<usize>::new());
+		assert_eq!(state.guides(4, 4, false, false), vec![0]);
+		assert_eq!(state.guides(8, 4, false, false), vec![0, 4]);
+	}
+
+	#[test]
+	fn caps_repeated_alignment_indent() {
+		let mut state = IndentGuideState::default();
+		state.guides(0, 4, false, false);
+		state.guides(4, 4, false, false);
+		assert_eq!(state.guides(20, 4, false, false), vec![0, 4]);
+		assert_eq!(state.guides(20, 4, false, false), vec![0, 4]);
+	}
+
+	#[test]
+	fn hides_guides_on_whitespace_only_lines() {
+		let mut state = IndentGuideState::default();
+		state.guides(0, 4, false, false);
+		assert!(state.guides(12, 4, true, false).is_empty());
 	}
 }
 
