@@ -10,7 +10,9 @@ use yazi_shared::{scope::Scope, url::{UrlBuf, UrlLike}};
 use super::{search::{Search, SearchHit}, syntax::Syntax};
 
 mod assist;
+mod outline;
 pub use assist::*;
+pub use outline::*;
 
 #[derive(Clone, Debug)]
 pub struct View {
@@ -33,6 +35,7 @@ pub struct View {
 	left:    usize,
 	search:  Option<Box<Search>>,
 	syntax:  Option<Box<Syntax>>,
+	outline: Option<Box<ViewOutline>>,
 	visual:  Option<ViewSelection>,
 	undo:    Vec<Change>,
 	joining: bool,
@@ -142,6 +145,7 @@ impl View {
 			left: 0,
 			search: None,
 			syntax,
+			outline: None,
 			visual: None,
 			undo: Vec::new(),
 			joining: false,
@@ -695,6 +699,7 @@ impl View {
 	}
 
 	fn replace(&mut self, range: Range<usize>, text: &str) {
+		self.outline = None;
 		self.assist_revision += 1;
 		if !self.joining {
 			self.undo.push(Change { cursor: self.cursor, version: self.version, edits: Vec::new() });
@@ -734,6 +739,7 @@ impl View {
 	pub fn undo(&mut self) -> bool {
 		self.end_change();
 		let Some(change) = self.undo.pop() else { return false };
+		self.outline = None;
 		self.assist_revision += 1;
 		for edit in change.edits.into_iter().rev() {
 			let range = edit.start..edit.start + edit.inserted;
@@ -1013,7 +1019,7 @@ impl View {
 	}
 
 	pub fn screen_cursor(&self, area: Rect) -> Option<Position> {
-		if area.width == 0 || area.height < 2 {
+		if area.width == 0 || area.height < 2 || self.outline().is_some() {
 			return None;
 		}
 		let gutter = self.gutter_width(area.width as usize);

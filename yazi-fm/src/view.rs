@@ -13,6 +13,8 @@ use yazi_shared::{data::Data, event::ActionCow, scope::Scope, url::{UrlBuf, UrlL
 use yazi_term::event::{KeyCode, KeyEvent, KeyEventKind};
 use yazi_widgets::input::InputOpt;
 
+mod outline;
+
 #[derive(Clone, Debug)]
 struct SaveResult {
 	result: Result<Option<FileStamp>, String>,
@@ -150,6 +152,7 @@ impl View {
 
 		let Some(view) = &mut cx.core.mgr.tabs[cx.tab].view else { succ!() };
 		if action.name == "focus" {
+			view.close_outline(false);
 			view.end_change();
 			view.focused = !view.focused;
 			succ!(render!());
@@ -179,6 +182,12 @@ impl View {
 			view.clear_count();
 		}
 		match action.name.as_ref() {
+			"outline" if view.focused && !view.insert && !view.saving && view.visual_mode().is_none() => {
+				if !view.open_outline() {
+					NotifyProxy::push_warn("Function outline", "Supported file type: Zig (.zig).");
+				}
+				succ!(render!());
+			}
 			"count" if !view.insert => {
 				let digit = action.str(0).parse::<usize>().unwrap_or_default().min(9);
 				if digit == 0 && view.pending_count().is_none() {
@@ -576,7 +585,10 @@ impl View {
 	}
 
 	pub(super) fn render(view: &mut DocumentView, area: Rect, buf: &mut Buffer) {
-		let area = LAYOUT.get().view.intersection(area);
+		let mut area = LAYOUT.get().view.intersection(area);
+		if let Some(outline) = view.outline() {
+			area = outline::render(outline, area, buf);
+		}
 		if area.is_empty() {
 			return;
 		}
