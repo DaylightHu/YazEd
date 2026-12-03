@@ -275,11 +275,24 @@ impl View {
 		if key.kind == KeyEventKind::Release {
 			return false;
 		}
-		if !view.saving && view.visual_mode() == Some(true) && key.modifiers.is_literal() {
+		let visual = view.visual_mode();
+		if !view.insert && visual.is_none() {
+			return false;
+		}
+		let mut bytes = [0; 4];
+		let text = key.text(&mut bytes);
+		let single = text.and_then(|text| {
+			let mut chars = text.chars();
+			chars.next().filter(|_| chars.next().is_none())
+		});
+		let literal = key.modifiers.is_literal();
+		if let Some(linewise) = visual
+			&& !view.saving
+		{
 			let changed = match key.code {
-				KeyCode::Tab => Some(view.indent_visual(false)),
-				KeyCode::Backspace => Some(view.indent_visual(true)),
-				_ => None,
+				KeyCode::Tab if literal && linewise => Some(view.indent_visual(false)),
+				KeyCode::Backspace if literal && linewise => Some(view.indent_visual(true)),
+				_ => single.is_some_and(|c| view.surround_visual(c)).then_some(true),
 			};
 			if let Some(changed) = changed {
 				Self::redraw(view, changed);
@@ -290,25 +303,18 @@ impl View {
 			return false;
 		}
 
-		let mut bytes = [0; 4];
-		let changed = if key.modifiers.is_literal() && key.code == KeyCode::Backspace {
+		let changed = if literal && key.code == KeyCode::Backspace {
 			!view.saving && view.smart_backspace()
-		} else if key.modifiers.is_literal() && key.code == KeyCode::Enter {
+		} else if literal && key.code == KeyCode::Enter {
 			!view.saving && view.insert_newline()
-		} else if key.modifiers.is_literal() && key.code == KeyCode::Tab {
+		} else if literal && key.code == KeyCode::Tab {
 			!view.saving && view.insert_indent()
-		} else if let Some(text) = key.text(&mut bytes) {
-			let mut chars = text.chars();
-			let single = chars.next().filter(|_| chars.next().is_none());
+		} else if let Some(text) = text {
 			!view.saving
 				&& if text.contains(char::is_control) {
 					view.paste(text)
-				} else if let Some(opener @ ('(' | '[' | '{')) = single {
-					view.type_opener(opener)
-				} else if let Some(closer @ (')' | ']' | '}')) = single {
-					view.type_closer(closer)
 				} else {
-					view.type_text(text)
+					single.is_some_and(|c| view.type_delimiter(c)) || view.type_text(text)
 				}
 		} else {
 			return false;
