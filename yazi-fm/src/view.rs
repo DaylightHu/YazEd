@@ -184,7 +184,7 @@ impl View {
 		match action.name.as_ref() {
 			"outline" if view.focused && !view.insert && !view.saving && view.visual_mode().is_none() => {
 				if !view.open_outline() {
-					NotifyProxy::push_warn("Function outline", "Supported file type: Zig (.zig).");
+					NotifyProxy::push_warn("Outline", "Supported file type: Zig (.zig).");
 				}
 				succ!(render!());
 			}

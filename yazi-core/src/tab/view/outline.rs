@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{borrow::Cow, iter::Peekable, ops::Range};
 
 use ropey::RopeSlice;
 use yazi_shared::url::UrlLike;
@@ -16,7 +16,14 @@ pub struct ViewOutline {
 pub struct OutlineSymbol {
 	pub name: String,
 	pub row:  usize,
+	pub kind: OutlineKind,
 	offset:   usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutlineKind {
+	Function,
+	Struct,
 }
 
 impl View {
@@ -26,7 +33,7 @@ impl View {
 		}
 		let row = self.cursor_line();
 		let outline = self.outline.get_or_insert_with(|| {
-			Box::new(ViewOutline { symbols: zig_functions(self.text.slice(..)), selected: 0, open: false })
+			Box::new(ViewOutline { symbols: zig_symbols(self.text.slice(..)), selected: 0, open: false })
 		});
 		let next = outline.symbols.partition_point(|symbol| symbol.offset <= self.cursor);
 		let previous = next.saturating_sub(1);
@@ -72,32 +79,59 @@ impl ViewOutline {
 	}
 }
 
+#[derive(PartialEq)]
 enum Token {
 	Function,
+	Constant,
+	Struct,
+	Layout,
+	Type,
 	Name(Range<usize>),
 	OpenParen,
+	OpenBrace,
+	Colon,
+	Equal,
 	Other,
 }
 
-fn zig_functions(text: RopeSlice<'_>) -> Vec<OutlineSymbol> {
+fn zig_symbols(text: RopeSlice<'_>) -> Vec<OutlineSymbol> {
 	let mut tokens = zig_tokens(text).peekable();
 	let mut symbols = Vec::new();
 	while let Some(token) = tokens.next() {
-		if !matches!(token, Token::Function) {
+		let kind = match token {
+			Token::Function => OutlineKind::Function,
+			Token::Constant => OutlineKind::Struct,
+			_ => continue,
+		};
+		let Some(Token::Name(name)) = tokens.next_if(|token| matches!(token, Token::Name(_))) else {
 			continue;
-		}
-		let Some(Token::Name(name)) = tokens.peek() else { continue };
-		let name = name.clone();
-		tokens.next();
-		if matches!(tokens.peek(), Some(Token::OpenParen)) {
+		};
+		let declared = match kind {
+			OutlineKind::Function => tokens.peek() == Some(&Token::OpenParen),
+			OutlineKind::Struct => zig_struct(&mut tokens),
+		};
+		if declared {
 			symbols.push(OutlineSymbol {
 				name:   text.slice(name.clone()).to_string(),
 				row:    text.char_to_line(name.start),
+				kind,
 				offset: name.start,
 			});
 		}
 	}
 	symbols
+}
+
+fn zig_struct(tokens: &mut Peekable<impl Iterator<Item = Token>>) -> bool {
+	if tokens.next_if_eq(&Token::Colon).is_some() && tokens.next_if_eq(&Token::Type).is_none() {
+		return false;
+	}
+	if tokens.next_if_eq(&Token::Equal).is_none() {
+		return false;
+	}
+	tokens.next_if_eq(&Token::Layout);
+	tokens.next_if_eq(&Token::Struct).is_some()
+		&& matches!(tokens.peek(), Some(Token::OpenBrace | Token::OpenParen))
 }
 
 fn zig_tokens(text: RopeSlice<'_>) -> impl Iterator<Item = Token> {
@@ -141,13 +175,24 @@ fn zig_tokens(text: RopeSlice<'_>) -> impl Iterator<Item = Token> {
 				{
 					end = offset + 1;
 				}
-				return Some(if c == 'f' && end == start + 2 && text.char(start + 1) == 'n' {
-					Token::Function
-				} else {
-					Token::Name(start..end)
+				let range = start..end;
+				let word: Cow<'_, str> = text.slice(range.clone()).into();
+				return Some(match word.as_ref() {
+					"fn" => Token::Function,
+					"const" => Token::Constant,
+					"struct" => Token::Struct,
+					"packed" | "extern" => Token::Layout,
+					"type" => Token::Type,
+					_ => Token::Name(range),
 				});
 			}
-			return Some(if c == '(' { Token::OpenParen } else { Token::Other });
+			return Some(match c {
+				'(' => Token::OpenParen,
+				'{' => Token::OpenBrace,
+				':' => Token::Colon,
+				'=' => Token::Equal,
+				_ => Token::Other,
+			});
 		}
 		None
 	})
@@ -160,16 +205,17 @@ mod tests {
 	use ropey::Rope;
 	use yazi_shared::scope::Scope;
 
-	use super::{View, zig_functions};
+	use super::{OutlineKind::{Function, Struct}, View, zig_symbols};
 
 	#[test]
 	fn recognises_zig_declarations_without_matching_strings_comments_or_function_types() {
 		let text = Rope::from_str(
 			r#"
 // fn comment() void {}
-const text = "fn string() void {}";
+// const Comment = struct {};
+const text = "const StringOnly = struct {}; fn string() void {}";
 const multiline =
-    \\fn multiline() void {}
+    \\const Multiline = struct {}; fn multiline() void {}
 ;
 const callback = *const fn (u8) void;
 pub fn codepointWidth(cp: u21) usize { return 1; }
@@ -177,42 +223,59 @@ const Nested = struct {
     extern fn @"quoted name"
         (arg: usize) void;
 };
+pub const Truncated: type = struct { end: usize };
+const Flags = packed struct(u8) { flag: bool, rest: u7 };
+const @"External type" = extern struct { value: c_int };
+const Alias = Nested;
+fn make() type { return struct {}; }
 fn displayWidth() usize { return 1; }
 "#,
 		);
-		let functions = zig_functions(text.slice(..));
-		let names: Vec<_> = functions.iter().map(|f| f.name.as_str()).collect();
-		assert_eq!(names, ["codepointWidth", r#"@"quoted name""#, "displayWidth"]);
-		for function in functions {
-			assert_eq!(text.char_to_line(function.offset), function.row);
+		let symbols = zig_symbols(text.slice(..));
+		let declarations: Vec<_> = symbols.iter().map(|s| (s.name.as_str(), s.kind)).collect();
+		assert_eq!(
+			declarations,
+			[
+				("codepointWidth", Function),
+				("Nested", Struct),
+				(r#"@"quoted name""#, Function),
+				("Truncated", Struct),
+				("Flags", Struct),
+				(r#"@"External type""#, Struct),
+				("make", Function),
+				("displayWidth", Function),
+			],
+		);
+		for symbol in symbols {
+			assert_eq!(text.char_to_line(symbol.offset), symbol.row);
 			assert_eq!(
-				text.slice(function.offset..function.offset + function.name.chars().count()).to_string(),
-				function.name,
+				text.slice(symbol.offset..symbol.offset + symbol.name.chars().count()).to_string(),
+				symbol.name,
 			);
 		}
 	}
 
 	#[test]
 	fn highlights_the_current_function_and_jumps_only_on_confirmation() {
-		let text = "fn first() void {}\npub fn second() void {}\n";
+		let text = "const Truncated = struct {};\nfn first() void {}\npub fn second() void {}\n";
 		let mut view = View::read(PathBuf::from("outline.zig").into(), text.as_bytes(), &Scope::default())
 			.unwrap();
-		view.move_to_line(1);
+		view.move_to_line(2);
 		assert!(view.open_outline());
 		assert_eq!(view.outline().unwrap().entries(1).next().unwrap().1.name, "second");
 		view.move_outline(-1);
 		view.close_outline(false);
-		assert_eq!(view.cursor_line(), 1);
+		assert_eq!(view.cursor_line(), 2);
 
 		assert!(view.open_outline());
-		view.move_outline(-1);
+		view.move_outline(-2);
 		view.close_outline(true);
-		assert_eq!(view.cursor, 3);
+		assert_eq!(view.cursor, 6);
 		assert!(view.outline().is_none());
 		assert!(!view.dirty());
 
-		view.type_text("renamed_");
+		view.type_text("Renamed");
 		assert!(view.open_outline());
-		assert_eq!(view.outline().unwrap().entries(1).next().unwrap().1.name, "renamed_first");
+		assert_eq!(view.outline().unwrap().entries(1).next().unwrap().1.name, "RenamedTruncated");
 	}
 }
