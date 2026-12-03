@@ -59,6 +59,13 @@ pub enum ViewSelectionOp {
 	Change,
 }
 
+#[derive(Clone, Copy)]
+pub enum WordMotion {
+	NextStart,
+	PreviousStart,
+	NextEnd,
+}
+
 pub struct ViewRegister {
 	text:     String,
 	linewise: bool,
@@ -702,6 +709,11 @@ impl View {
 		}
 	}
 
+	pub fn move_word(&mut self, motion: WordMotion, count: usize) {
+		self.end_change();
+		self.set_cursor(word_destination(self.text.slice(..), self.cursor, motion, count));
+	}
+
 	pub fn line_edge(&mut self, end: bool) {
 		self.end_change();
 		let line = self.cursor_line();
@@ -1040,6 +1052,54 @@ mod indent_guide_tests {
 	}
 }
 
+#[cfg(test)]
+mod word_motion_tests {
+	use super::{Rope, Scope, View, ViewSelectionSpan, WordMotion::*, word_destination};
+
+	#[test]
+	fn moves_by_identifier_and_symbol_runs_across_lines() {
+		let text = Rope::from_str("  user_profile::send\r\n\t名字");
+		let text = text.slice(..);
+		assert_eq!(word_destination(text, 0, NextStart, 1), 2);
+		assert_eq!(word_destination(text, 2, NextStart, 1), 14);
+		assert_eq!(word_destination(text, 2, NextStart, 3), 23);
+		assert_eq!(word_destination(text, 23, PreviousStart, 2), 14);
+		assert_eq!(word_destination(text, 14, PreviousStart, 1), 2);
+		assert_eq!(word_destination(text, 2, NextEnd, 3), 19);
+		assert_eq!(word_destination(text, 19, NextEnd, 1), 24);
+	}
+
+	#[test]
+	fn keeps_combining_characters_and_emoji_together() {
+		let text = Rope::from_str("e\u{301}x 👩‍💻 y");
+		let text = text.slice(..);
+		assert_eq!(word_destination(text, 0, NextEnd, 1), 2);
+		assert_eq!(word_destination(text, 2, NextEnd, 1), 4);
+		assert_eq!(word_destination(text, 4, NextEnd, 1), 8);
+		assert_eq!(word_destination(text, 8, PreviousStart, 1), 4);
+		assert_eq!(word_destination(text, 4, PreviousStart, 1), 0);
+		assert_eq!(word_destination(text, 0, NextStart, 999_999), text.len_chars());
+	}
+
+	#[test]
+	fn counted_motion_extends_the_visual_selection() {
+		let mut view = View::read(
+			std::path::PathBuf::from("/tmp/word-motion.txt").into(),
+			"alpha beta γ".as_bytes(),
+			&Scope::default(),
+		)
+		.unwrap();
+
+		view.toggle_visual(false);
+		view.push_count(2);
+		let count = view.take_count();
+		view.move_word(NextEnd, count);
+
+		assert!(matches!(view.visual_span(), Some(ViewSelectionSpan::Bytes(span)) if span == (0..10)));
+		assert!(!view.dirty());
+	}
+}
+
 struct TextReader<'a, R> {
 	reader: R,
 	scope:  &'a Scope,
@@ -1093,6 +1153,71 @@ fn grapheme_bounds(slice: RopeSlice<'_>, offset: usize) -> (usize, usize) {
 	let previous = boundary(slice, offset, true);
 	let next = boundary(slice, previous, false);
 	if next > offset && offset > previous { (previous, next) } else { (offset, offset) }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WordKind {
+	Space,
+	Word,
+	Symbol,
+}
+
+fn word_destination(text: RopeSlice<'_>, start: usize, motion: WordMotion, mut count: usize) -> usize {
+	if count == 0 {
+		return start;
+	}
+
+	let len = text.len_bytes();
+	let kind_at = |byte| {
+		if byte == len {
+			return WordKind::Space;
+		}
+		let (chunk, chunk_start, ..) = text.chunk_at_byte(byte);
+		let c = chunk[byte - chunk_start..].chars().next().unwrap();
+		if c.is_whitespace() {
+			WordKind::Space
+		} else if c.is_alphanumeric() || c == '_' {
+			WordKind::Word
+		} else {
+			WordKind::Symbol
+		}
+	};
+
+	let start = text.char_to_byte(start);
+	let backward = matches!(motion, WordMotion::PreviousStart);
+	let mut cursor = GraphemeCursor::new(start, len, true);
+	let mut position = start;
+	let mut kind = kind_at(position);
+	let mut last_stop = start;
+	while let Some(next) = seek_boundary(text, &mut cursor, backward) {
+		let next_kind = kind_at(next);
+		if kind != next_kind {
+			let stop = match motion {
+				WordMotion::NextStart if next_kind != WordKind::Space => Some(next),
+				WordMotion::PreviousStart | WordMotion::NextEnd
+					if position != start && kind != WordKind::Space =>
+				{
+					Some(position)
+				}
+				_ => None,
+			};
+			if let Some(stop) = stop {
+				count -= 1;
+				if count == 0 {
+					return text.byte_to_char(stop);
+				}
+				last_stop = stop;
+			}
+		}
+		position = next;
+		kind = next_kind;
+	}
+
+	match motion {
+		WordMotion::NextStart => text.len_chars(),
+		WordMotion::PreviousStart => 0,
+		WordMotion::NextEnd => text.byte_to_char(last_stop),
+	}
 }
 
 fn seek_boundary(
