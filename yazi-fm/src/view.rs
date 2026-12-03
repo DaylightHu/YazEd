@@ -5,7 +5,7 @@ use ratatui_core::{buffer::Buffer, layout::Rect, style::{Modifier, Style}};
 use yazi_actor::act;
 use yazi_boot::BOOT;
 use yazi_config::{LAYOUT, THEME, popup::ConfirmCfg};
-use yazi_core::{Ctx, input::{ViewPrompt, ViewPromptKind}, mgr::OpenOpt, tab::{FileStamp, View as DocumentView, ViewSelectionOp, ViewSelectionSpan, cell_width, grapheme_text, graphemes}};
+use yazi_core::{Ctx, input::{ViewPrompt, ViewPromptKind}, mgr::OpenOpt, tab::{FileStamp, View as DocumentView, ViewSelectionOp, ViewSelectionSpan, WordMotion, cell_width, grapheme_text, graphemes}};
 use yazi_macro::{emit, impl_data_any, relay, render, succ};
 use yazi_proxy::ConfirmProxy;
 use yazi_scheduler::NotifyProxy;
@@ -175,7 +175,7 @@ impl View {
 		}
 
 		let height = LAYOUT.get().view.height.saturating_sub(1).max(1) as isize;
-		if !matches!(action.name.as_ref(), "count" | "left" | "right" | "up" | "down") {
+		if !matches!(action.name.as_ref(), "count" | "left" | "right" | "up" | "down" | "word") {
 			view.clear_count();
 		}
 		match action.name.as_ref() {
@@ -241,6 +241,16 @@ impl View {
 			"right" => {
 				let count = view.take_count();
 				view.horizontal_count(false, count);
+			}
+			"word" if !view.insert => {
+				let count = view.take_count();
+				let motion = match action.str(0) {
+					"next" => WordMotion::NextStart,
+					"previous" => WordMotion::PreviousStart,
+					"end" => WordMotion::NextEnd,
+					_ => succ!(),
+				};
+				view.move_word(motion, count);
 			}
 			"up" => {
 				let count = view.take_count().min(isize::MAX as usize) as isize;
