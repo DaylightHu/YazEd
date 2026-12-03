@@ -232,16 +232,42 @@ impl View {
 		true
 	}
 
-	pub fn type_opener(&mut self, opener: char) -> bool {
-		let pair = match opener {
-			'(' => "()",
-			'[' => "[]",
-			'{' => "{}",
-			_ => return false,
+	pub fn type_delimiter(&mut self, key: char) -> bool {
+		let Some((open, close)) = delimiter_pair(key) else {
+			return false;
 		};
+		if open == close {
+			if self.is_escaped(self.cursor) {
+				let mut bytes = [0; 4];
+				return self.type_text(key.encode_utf8(&mut bytes));
+			}
+			if self.skip_closer(key) {
+				return true;
+			}
+			let previous = self.cursor.checked_sub(1).and_then(|pos| self.text.get_char(pos));
+			if key == '\'' && previous.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+				return self.type_text("'");
+			}
+		} else if key == close {
+			return self.type_closer(close);
+		}
+
 		let cursor = self.cursor;
-		self.replace(cursor..cursor, pair);
+		let pair: String = [open, close].into_iter().collect();
+		self.replace(cursor..cursor, &pair);
 		self.set_cursor(cursor + 1);
+		true
+	}
+
+	fn is_escaped(&self, cursor: usize) -> bool {
+		self.text.chars_at(cursor).reversed().take_while(|&c| c == '\\').count() % 2 != 0
+	}
+
+	fn skip_closer(&mut self, closer: char) -> bool {
+		if self.text.get_char(self.cursor) != Some(closer) {
+			return false;
+		}
+		self.set_cursor(self.adjacent(false));
 		true
 	}
 
@@ -295,10 +321,11 @@ impl View {
 		if self.cursor > 0 {
 			let before = self.text.get_char(self.cursor - 1);
 			let after = self.text.get_char(self.cursor);
-			if matches!(
-				(before, after),
-				(Some('('), Some(')')) | (Some('['), Some(']')) | (Some('{'), Some('}'))
-			) {
+			if let Some((open, close)) = before.and_then(delimiter_pair)
+				&& before == Some(open)
+				&& after == Some(close)
+				&& (open != close || !self.is_escaped(self.cursor - 1))
+			{
 				self.replace(self.cursor - 1..self.cursor + 1, "");
 				return true;
 			}
@@ -320,9 +347,8 @@ impl View {
 		self.delete(true)
 	}
 
-	pub fn type_closer(&mut self, closer: char) -> bool {
-		if self.text.get_char(self.cursor) == Some(closer) {
-			self.set_cursor(self.cursor + 1);
+	fn type_closer(&mut self, closer: char) -> bool {
+		if self.skip_closer(closer) {
 			return true;
 		}
 		let row = self.cursor_line();
@@ -537,6 +563,42 @@ impl View {
 			let end = boundary(self.text.slice(..), self.text.char_to_byte(end), false);
 			ViewSelectionSpan::Bytes(self.text.char_to_byte(start)..end)
 		})
+	}
+
+	pub fn surround_visual(&mut self, key: char) -> bool {
+		let Some((open, close)) = delimiter_pair(key) else {
+			return false;
+		};
+		let Some(span) = self.visual_span() else {
+			return false;
+		};
+		let range = match span {
+			ViewSelectionSpan::Bytes(bytes) => {
+				self.text.byte_to_char(bytes.start)..self.text.byte_to_char(bytes.end)
+			}
+			ViewSelectionSpan::Lines(lines) => {
+				let last = *lines.end();
+				// Leave the final line ending outside the delimiters.
+				self.text.line_to_char(*lines.start())
+					..self.text.line_to_char(last) + self.line(last).len_chars()
+			}
+		};
+
+		let start = range.start;
+		let selected = self.text.slice(range.clone());
+		let mut wrapped = String::with_capacity(selected.len_bytes() + 2);
+		wrapped.push(open);
+		for chunk in selected.chunks() {
+			wrapped.push_str(chunk);
+		}
+		wrapped.push(close);
+
+		self.visual = None;
+		self.clear_count();
+		self.end_change();
+		self.replace(range, &wrapped);
+		self.set_cursor(start);
+		true
 	}
 
 	pub fn finish_visual(&mut self, op: ViewSelectionOp) -> Option<ViewRegister> {
@@ -1100,6 +1162,86 @@ mod word_motion_tests {
 	}
 }
 
+#[cfg(test)]
+mod delimiter_tests {
+	use super::{Scope, View};
+
+	fn view(text: &str) -> View {
+		View::read(
+			std::path::PathBuf::from("/tmp/delimiters.txt").into(),
+			text.as_bytes(),
+			&Scope::default(),
+		)
+		.unwrap()
+	}
+
+	#[test]
+	fn completes_quotes_skips_the_closer_and_deletes_empty_pairs() {
+		for quote in ['\'', '"'] {
+			let mut view = view("");
+			view.enter_insert(false);
+			assert!(view.type_delimiter(quote));
+			assert_eq!(view.text.to_string(), format!("{quote}{quote}"));
+			assert_eq!(view.cursor, 1);
+			assert!(view.smart_backspace());
+			assert_eq!(view.text.len_chars(), 0);
+
+			view.type_delimiter(quote);
+			view.type_text("lihua");
+			assert!(view.type_delimiter(quote));
+			assert_eq!(view.text.to_string(), format!("{quote}lihua{quote}"));
+			assert_eq!(view.cursor, 7);
+		}
+	}
+
+	#[test]
+	fn types_escaped_quotes_and_apostrophes_literally() {
+		let mut escaped = view(r#"\"#);
+		escaped.line_edge(true);
+		escaped.type_delimiter('"');
+		assert_eq!(escaped.text.to_string(), r#"\""#);
+
+		let mut even = view(r"\\");
+		even.line_edge(true);
+		even.type_delimiter('"');
+		assert_eq!(even.text.to_string(), r#"\\"""#);
+
+		let mut apostrophe = view("don");
+		apostrophe.line_edge(true);
+		apostrophe.type_delimiter('\'');
+		apostrophe.type_text("t");
+		assert_eq!(apostrophe.text.to_string(), "don't");
+	}
+
+	#[test]
+	fn surrounds_a_character_selection_and_undoes_it_as_one_change() {
+		let mut view = view("mynameislihua");
+		view.set_cursor(8);
+		view.toggle_visual(false);
+		view.horizontal_count(false, 4);
+
+		assert!(view.surround_visual('('));
+		assert_eq!(view.text.to_string(), "mynameis(lihua)");
+		assert_eq!(view.visual_mode(), None);
+		assert_eq!(view.cursor, 8);
+
+		assert!(view.undo());
+		assert_eq!(view.text.to_string(), "mynameislihua");
+		assert!(!view.dirty());
+	}
+
+	#[test]
+	fn surrounds_whole_lines_as_one_block_without_taking_the_final_newline() {
+		let mut view = view("keep\r\nalpha\r\nβeta\r\nnext\r\n");
+		view.move_to_line(2);
+		view.toggle_visual(true);
+		view.vertical(-1);
+
+		assert!(view.surround_visual(']'));
+		assert_eq!(view.text.to_string(), "keep\r\n[alpha\r\nβeta]\r\nnext\r\n");
+	}
+}
+
 struct TextReader<'a, R> {
 	reader: R,
 	scope:  &'a Scope,
@@ -1138,6 +1280,16 @@ pub fn grapheme_text(grapheme: RopeSlice<'_>) -> Cow<'_, str> {
 	} else {
 		grapheme.into()
 	}
+}
+
+fn delimiter_pair(key: char) -> Option<(char, char)> {
+	Some(match key {
+		'(' | ')' => ('(', ')'),
+		'[' | ']' => ('[', ']'),
+		'{' | '}' => ('{', '}'),
+		'\'' | '"' => (key, key),
+		_ => return None,
+	})
 }
 
 fn boundary(slice: RopeSlice<'_>, offset: usize, backward: bool) -> usize {
