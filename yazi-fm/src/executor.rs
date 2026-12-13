@@ -172,9 +172,12 @@ impl<'a> Executor<'a> {
 		// VFS
 		on!(download);
 		on!(upload);
-		on!(displace_do);
 
 		match action.name.as_ref() {
+			"displace_do" => match act!(mgr:displace_do, cx, action)? {
+				Data::Url(url) if yazi_boot::BOOT.chooser_file.is_none() => View::open_url(cx, url, false),
+				result => Ok(result),
+			},
 			"view_open" => View::open(cx, action),
 			"view_opened" => View::opened(cx, action),
 			// Help
