@@ -31,9 +31,19 @@ impl Actor for DisplaceDo {
 			cx.tab_mut().backstack.replace(trail);
 		}
 
-		// Reveal files in their parent
+		let auth = opt.from.auth();
+		let startup = auth.scheme == "go" && auth.domain.as_ref() == b"boot";
+		if startup && file.is_hidden() {
+			cx.tab_mut().pref.show_hidden = true;
+		}
+
+		// Return the resolved startup path to the editor, independent of the list cursor.
 		if file.is_file() {
-			return act!(mgr:reveal, cx, (file.url, CdSource::Displace));
+			act!(mgr:reveal, cx, (file.url.clone(), CdSource::Displace))?;
+			if startup && file.as_local().is_some() {
+				succ!(file.url);
+			}
+			succ!();
 		}
 
 		// Enter the resolved directory then restore its hover by key

@@ -33,6 +33,9 @@ impl View {
 		if BOOT.chooser_file.is_some() || !cx.tab().mode.is_normal() {
 			return act!(mgr:open, cx, action);
 		}
+		if cx.tab().selected.is_empty() && cx.hovered().is_some_and(|file| file.is_dir()) {
+			return act!(mgr:enter, cx);
+		}
 
 		let url = {
 			let mut files = cx.tab().selected_or_hovered_files();
@@ -44,7 +47,10 @@ impl View {
 		let Some(url) = url else {
 			return act!(mgr:open, cx, action);
 		};
+		Self::open_url(cx, url, true)
+	}
 
+	pub(super) fn open_url(cx: &mut Ctx, url: UrlBuf, external_fallback: bool) -> Result<Data> {
 		if let Some(view) = &mut cx.tab_mut().view
 			&& view.url == url
 		{
@@ -74,6 +80,9 @@ impl View {
 			let mut action = relay!(mgr:view_opened).with_scope(scope).with("cwd", cwd).with("url", url);
 			if let Some(view) = view {
 				action = action.with_any("view", view);
+			} else if !external_fallback {
+				// A binary or unreadable startup file should stay selected in the manager.
+				action = action.with("reveal-only", true);
 			}
 			emit!(Call(action));
 		});
@@ -108,6 +117,9 @@ impl View {
 
 	pub(super) fn opened(cx: &mut Ctx, mut action: ActionCow) -> Result<Data> {
 		cx.tab_mut().view_load = None;
+		if action.bool("reveal-only") {
+			succ!();
+		}
 		if let Some(view) = action.take_any("view") {
 			if cx.tab().view.as_ref().is_some_and(DocumentView::protect) {
 				succ!();
